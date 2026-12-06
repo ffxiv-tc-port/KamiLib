@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Dalamud.Plugin;
@@ -121,7 +122,14 @@ public static class Configuration {
     private static void SaveFile<T>(IDalamudPluginInterface pluginInterface, string filePath, T file) {
         try {
             var fileText = JsonSerializer.Serialize(file, file!.GetType(), SerializerOptions);
-            FilesystemUtil.WriteAllTextSafe(filePath, fileText);
+
+            // 與 WriteAllTextSafe(path, text) 寫出的位元組相同（UTF-8、無 BOM）。
+            // 內容沒變就不寫：WriteAllBytesSafe 每次都刷進磁碟，登入時整批存檔會卡住框架執行緒。
+            var fileBytes = Encoding.UTF8.GetBytes(fileText);
+            if (!FileContentEquals(filePath, fileBytes)) {
+                FilesystemUtil.WriteAllBytesSafe(filePath, fileBytes);
+            }
+
             RememberWrittenFile(filePath, fileText);
         }
         catch (Exception e) {
@@ -129,7 +137,20 @@ public static class Configuration {
             var localLog = pluginInterface.Create<LogWrapper>();
             localLog?.Log.Error(e, $"Error trying to save file {filePath}");
         }
-    } 
+    }
+
+    /// <summary>磁碟上的檔與 <paramref name="bytes"/> 逐位元組相同才回 true；檔案不存在、長度不同或讀檔失敗一律回 false（照常寫）。</summary>
+    private static bool FileContentEquals(string filePath, byte[] bytes) {
+        try {
+            var fileInfo = new FileInfo(filePath);
+            if (!fileInfo.Exists || fileInfo.Length != bytes.Length) return false;
+
+            return File.ReadAllBytes(fileInfo.FullName).AsSpan().SequenceEqual(bytes);
+        }
+        catch (Exception) {
+            return false;
+        }
+    }
 
     /// <param name="fileInfo">剛判過 Exists 的 FileInfo：修改時間與大小沿用那一次查詢，不再多問一次檔案系統。</param>
     private static string ReadFileText(FileInfo fileInfo) {
