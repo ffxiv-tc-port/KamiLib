@@ -89,7 +89,9 @@ public static class Configuration {
                 localLog?.Log.Error(e, $"Error trying to load file {filePath}, creating a new one instead.");
                 
                 BackupBadFile(pluginInterface, filePath);
-                SaveFile(pluginInterface, filePath, createFunc());
+                var replacement = createFunc();
+                SaveFile(pluginInterface, filePath, replacement);
+                return replacement;
             }
         }
 
