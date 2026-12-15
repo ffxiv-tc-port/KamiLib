@@ -34,7 +34,8 @@ public class WindowManager : IDisposable {
         pluginInterface.UiBuilder.Draw -= windowSystem.Draw;
         pluginInterface.UiBuilder.OpenConfigUi -= OpenConfigurationWindow;
 
-        foreach (var window in windowSystem.Windows) {
+        // 有些視窗的 OnClose 會把自己移出清單，所以列舉複本。
+        foreach (var window in windowSystem.Windows.ToArray()) {
             window.OnClose();
         }
         
@@ -65,7 +66,7 @@ public class WindowManager : IDisposable {
 
         window.TitleBarButtons.Add(new Dalamud.Interface.Windowing.Window.TitleBarButton {
             Icon = FontAwesomeIcon.Question,
-            ShowTooltip = () => ImGui.SetTooltip($"Window by {pluginInterface.InternalName}{(window.AdditionalInfoTooltip is not null ? "\n\n" : "")}{window.AdditionalInfoTooltip}"),
+            ShowTooltip = () => ImGui.SetTooltip($"{pluginInterface.InternalName} 插件的視窗{(window.AdditionalInfoTooltip is not null ? "\n\n" : "")}{window.AdditionalInfoTooltip}"),
             IconOffset = new Vector2(3.0f, 1.0f),
             Priority = -1,
         });

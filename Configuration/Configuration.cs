@@ -1,8 +1,11 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Dalamud.Plugin;
 using Dalamud.Utility;
 using KamiLib.Classes;
@@ -14,6 +17,12 @@ public static class Configuration {
         WriteIndented = true,
         IncludeFields = true,
     };
+
+    // 每次登入都整批重讀角色設定檔：讀過的內容記在記憶體裡，檔案的修改時間與大小都沒變才沿用，
+    // 所以外部改檔、複製設定也會照常讀到新內容。經 SaveFile 寫入時當場換成寫進去的內容。
+    private readonly record struct CachedFileText(DateTime LastWriteTimeUtc, long Length, string Text);
+
+    private static readonly ConcurrentDictionary<string, CachedFileText> FileTextCache = new(StringComparer.OrdinalIgnoreCase);
     
     /// <summary>
     /// Load a configuration file for a specific character.
@@ -63,11 +72,12 @@ public static class Configuration {
         var fileInfo = new FileInfo(filePath);
         if (fileInfo is { Exists: true }) {
             try {
-                var fileText = File.ReadAllText(fileInfo.FullName);
+                var fileText = ReadFileText(fileInfo);
                 var dataObject = JsonSerializer.Deserialize<T>(fileText, SerializerOptions);
 
                 // If deserialize result is null, create a new instance instead and save it.
                 if (dataObject is null) {
+                    BackupBadFile(pluginInterface, filePath);
                     dataObject = createFunc();
                     SaveFile(pluginInterface, filePath, dataObject);
                 }
@@ -79,7 +89,10 @@ public static class Configuration {
                 var localLog = pluginInterface.Create<LogWrapper>();
                 localLog?.Log.Error(e, $"Error trying to load file {filePath}, creating a new one instead.");
                 
-                SaveFile(pluginInterface, filePath, createFunc());
+                BackupBadFile(pluginInterface, filePath);
+                var replacement = createFunc();
+                SaveFile(pluginInterface, filePath, replacement);
+                return replacement;
             }
         }
 
@@ -89,21 +102,97 @@ public static class Configuration {
         return newFile;
     }
 
+    private static readonly ConcurrentDictionary<string, byte> BackupOwed = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 讀不懂的檔在被預設值覆寫之前另存成 <c>&lt;原檔名&gt;.bad-&lt;時間戳&gt;</c>，使用者的設定／進度還救得回來。
+    /// 備份失敗照樣回預設、插件照常載入，但記在 <see cref="BackupOwed"/>：SaveFile 寫入前再試一次，不成就不覆寫。
+    /// </summary>
+    private static void BackupBadFile(IDalamudPluginInterface pluginInterface, string filePath) {
+        var localLog = pluginInterface.Create<LogWrapper>();
+
+        try {
+            var backupPath = $"{filePath}.bad-{DateTime.Now:yyyyMMdd-HHmmss}";
+            File.Copy(filePath, backupPath, overwrite: false);
+            BackupOwed.TryRemove(filePath, out _);
+            localLog?.Log.Information($"讀不懂的設定檔已另存為 {backupPath}，原檔將以預設值重建。");
+        }
+        catch (Exception e) {
+            BackupOwed[filePath] = 0;
+            localLog?.Log.Error(e, $"Error trying to back up unreadable file {filePath}, it will not be overwritten until a backup succeeds.");
+        }
+    }
+
     private static void SaveFile<T>(IDalamudPluginInterface pluginInterface, string filePath, T file) {
         try {
             var fileText = JsonSerializer.Serialize(file, file!.GetType(), SerializerOptions);
-            FilesystemUtil.WriteAllTextSafe(filePath, fileText);
+
+            // 與 WriteAllTextSafe(path, text) 寫出的位元組相同（UTF-8、無 BOM）。
+            // 內容沒變就不寫：WriteAllBytesSafe 每次都刷進磁碟，登入時整批存檔會卡住框架執行緒。
+            var fileBytes = Encoding.UTF8.GetBytes(fileText);
+            if (!FileContentEquals(filePath, fileBytes)) {
+                if (BackupOwed.ContainsKey(filePath) && File.Exists(filePath)) {
+                    BackupBadFile(pluginInterface, filePath);
+                    if (BackupOwed.ContainsKey(filePath)) return;
+                }
+
+                FilesystemUtil.WriteAllBytesSafe(filePath, fileBytes);
+            }
+
+            RememberWrittenFile(filePath, fileText);
         }
         catch (Exception e) {
+            ForgetCachedFile(filePath);
             var localLog = pluginInterface.Create<LogWrapper>();
             localLog?.Log.Error(e, $"Error trying to save file {filePath}");
         }
-    } 
+    }
+
+    /// <summary>磁碟上的檔與 <paramref name="bytes"/> 逐位元組相同才回 true；檔案不存在、長度不同或讀檔失敗一律回 false（照常寫）。</summary>
+    private static bool FileContentEquals(string filePath, byte[] bytes) {
+        try {
+            var fileInfo = new FileInfo(filePath);
+            if (!fileInfo.Exists || fileInfo.Length != bytes.Length) return false;
+
+            return File.ReadAllBytes(fileInfo.FullName).AsSpan().SequenceEqual(bytes);
+        }
+        catch (Exception) {
+            return false;
+        }
+    }
+
+    /// <param name="fileInfo">剛判過 Exists 的 FileInfo：修改時間與大小沿用那一次查詢，不再多問一次檔案系統。</param>
+    private static string ReadFileText(FileInfo fileInfo) {
+        var lastWrite = fileInfo.LastWriteTimeUtc;
+        var length = fileInfo.Length;
+
+        if (FileTextCache.TryGetValue(fileInfo.FullName, out var cached) && cached.LastWriteTimeUtc == lastWrite && cached.Length == length) {
+            return cached.Text;
+        }
+
+        var text = File.ReadAllText(fileInfo.FullName);
+        FileTextCache[fileInfo.FullName] = new CachedFileText(lastWrite, length, text);
+        return text;
+    }
+
+    private static void RememberWrittenFile(string filePath, string text) {
+        var fileInfo = new FileInfo(filePath);
+        if (fileInfo.Exists) {
+            FileTextCache[fileInfo.FullName] = new CachedFileText(fileInfo.LastWriteTimeUtc, fileInfo.Length, text);
+        }
+        else {
+            FileTextCache.TryRemove(fileInfo.FullName, out _);
+        }
+    }
+
+    /// <summary>不經 SaveFile 改動角色檔的地方（例如複製設定）改完要呼叫。</summary>
+    internal static void ForgetCachedFile(string filePath)
+        => FileTextCache.TryRemove(Path.GetFullPath(filePath), out _);
 
     internal static DirectoryInfo GetCharacterDirectoryInfo(this IDalamudPluginInterface pluginInterface, ulong contentId) {
         var directoryInfo = new DirectoryInfo(Path.Combine(pluginInterface.ConfigDirectory.FullName, contentId.ToString()));
         
-        if (directoryInfo is { Exists: false }) {
+        if (directoryInfo is { Exists: false } && contentId is not 0) {
             directoryInfo.Create();
         }
         
@@ -118,17 +207,83 @@ public static class Configuration {
     internal static IEnumerable<CharacterConfiguration> GetAllCharacterConfigurations(this IDalamudPluginInterface pluginInterface) 
         => pluginInterface.GetAllCharacterContentIds().Select(pluginInterface.LoadCharacterConfiguration);
 
+    /// <remarks>
+    /// 這裡以<b>基底型別</b>讀插件衍生型別存的檔：讀不懂時不可以走 <see cref="LoadFile{T}"/> 的「以預設值覆寫」，
+    /// 那會抹掉衍生欄位。改成只在記憶體裡給一份佔位設定（標 <see cref="CharacterConfiguration.ReadFailed"/>，不會被寫回），
+    /// 檔案留給插件自己在該角色登入時處理。
+    /// </remarks>
     private static CharacterConfiguration LoadCharacterConfiguration(this IDalamudPluginInterface pluginInterface, ulong contentId) {
+        var fileInfo = pluginInterface.GetCharacterFileInfo(contentId, "System.config.json");
+        if (fileInfo.Exists && !TryReadCharacterConfiguration(pluginInterface, fileInfo)) {
+            var placeholder = CreateNewCharacterConfig(contentId);
+            placeholder.ReadFailed = true;
+            return placeholder;
+        }
+
         var loadedConfiguration = pluginInterface.LoadCharacterFile(contentId, "System.config.json", () => CreateNewCharacterConfig(contentId));
         if (loadedConfiguration is { Version: not 2, ContentId: 0 }) {
             loadedConfiguration.Version = 2;
             loadedConfiguration.ContentId = contentId;
-            pluginInterface.SaveCharacterFile(contentId, "System.config.json", loadedConfiguration);
+            pluginInterface.SaveCharacterConfiguration(loadedConfiguration);
         }
 
         return loadedConfiguration;
     }
     
+    /// <summary>
+    /// 把 <see cref="CharacterConfiguration"/> 自己的欄位寫進該角色的 System.config.json，檔案裡其他的鍵原樣保留。
+    /// </summary>
+    /// <remarks>
+    /// 那個檔是插件以自己的衍生型別（例如 DailyDuty／SortaKinda 的 SystemConfig）存的，
+    /// 以基底型別整份寫回會丟掉衍生欄位。檔案不存在或不是 JSON 物件時才整份寫；讀檔失敗就不寫。
+    /// </remarks>
+    internal static void SaveCharacterConfiguration(this IDalamudPluginInterface pluginInterface, CharacterConfiguration configuration) {
+        if (configuration.ReadFailed) return;
+
+        var filePath = pluginInterface.GetCharacterFileInfo(configuration.ContentId, "System.config.json").FullName;
+
+        JsonObject? existing;
+        try {
+            existing = File.Exists(filePath) ? JsonNode.Parse(File.ReadAllText(filePath)) as JsonObject : null;
+        }
+        catch (JsonException) {
+            existing = null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) {
+            var localLog = pluginInterface.Create<LogWrapper>();
+            localLog?.Log.Error(e, $"Error trying to read file {filePath}, leaving it unchanged.");
+            return;
+        }
+
+        if (existing is null) {
+            if (File.Exists(filePath)) BackupBadFile(pluginInterface, filePath);
+            SaveFile(pluginInterface, filePath, configuration);
+            return;
+        }
+
+        var baseFields = JsonSerializer.SerializeToNode(configuration, typeof(CharacterConfiguration), SerializerOptions)!.AsObject();
+        foreach (var (key, value) in baseFields) {
+            existing[key] = value?.DeepClone();
+        }
+
+        SaveFile(pluginInterface, filePath, existing);
+    }
+
+    private static bool TryReadCharacterConfiguration(IDalamudPluginInterface pluginInterface, FileInfo fileInfo) {
+        try {
+            if (JsonSerializer.Deserialize<CharacterConfiguration>(ReadFileText(fileInfo), SerializerOptions) is not null) return true;
+        }
+        catch (Exception e) {
+            var localLog = pluginInterface.Create<LogWrapper>();
+            localLog?.Log.Error(e, $"Error trying to read {fileInfo.FullName} for the character list; leaving the file unchanged.");
+            return false;
+        }
+
+        var log = pluginInterface.Create<LogWrapper>();
+        log?.Log.Error($"{fileInfo.FullName} is null; leaving the file unchanged for the character list.");
+        return false;
+    }
+
     private static IEnumerable<ulong> GetAllCharacterContentIds(this IDalamudPluginInterface pluginInterface) {
         if (pluginInterface.ConfigDirectory is { Exists: true } directoryInfo) {
             foreach (var directory in directoryInfo.EnumerateDirectories()) {
@@ -141,9 +296,9 @@ public static class Configuration {
 
     private static CharacterConfiguration CreateNewCharacterConfig(ulong contentId) 
         => new() {
-            CharacterName = "Unknown Name",
+            CharacterName = "未知角色",
             ContentId = contentId,
             Version = 2,
-            CharacterWorld = "Unknown World",
+            CharacterWorld = "未知 World",
         };
 }
