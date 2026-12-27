@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -33,8 +34,13 @@ public static class Configuration {
     /// <param name="createFunc">A function to create that file if loading fails.</param>
     /// <typeparam name="T">Type of file to load, needed for serialization.</typeparam>
     /// <returns>Either a loaded config file, or a new'd file of type T.</returns>
-    public static T LoadCharacterFile<T>(this IDalamudPluginInterface pluginInterface, ulong contentId, string fileName, Func<T> createFunc) where T : new() 
-        => LoadFile(pluginInterface, pluginInterface.GetCharacterFileInfo(contentId, fileName).FullName, createFunc);
+    public static T LoadCharacterFile<T>(this IDalamudPluginInterface pluginInterface, ulong contentId, string fileName, Func<T> createFunc) where T : new() {
+        // 檔案在＝角色目錄一定在：先直接看檔（查一次磁碟），只有檔案不在時才走會建目錄的路徑。
+        var direct = new FileInfo(Path.Combine(GetConfigRoot(pluginInterface), contentId.ToString(), fileName));
+        return direct.Exists
+            ? LoadFile(pluginInterface, direct, direct.FullName, createFunc)
+            : LoadFile(pluginInterface, pluginInterface.GetCharacterFileInfo(contentId, fileName).FullName, createFunc);
+    }
 
     /// <summary>
     /// Load a configuration file from the plugin specific config directory.
@@ -68,8 +74,10 @@ public static class Configuration {
     public static void SaveConfigFile<T>(this IDalamudPluginInterface pluginInterface, string fileName, T file)
         => SaveFile(pluginInterface, Path.Combine(pluginInterface.GetPluginConfigDirectory(), fileName), file);
 
-    private static T LoadFile<T>(IDalamudPluginInterface pluginInterface, string filePath, Func<T> createFunc) where T : new() {
-        var fileInfo = new FileInfo(filePath);
+    private static T LoadFile<T>(IDalamudPluginInterface pluginInterface, string filePath, Func<T> createFunc) where T : new()
+        => LoadFile(pluginInterface, new FileInfo(filePath), filePath, createFunc);
+
+    private static T LoadFile<T>(IDalamudPluginInterface pluginInterface, FileInfo fileInfo, string filePath, Func<T> createFunc) where T : new() {
         if (fileInfo is { Exists: true }) {
             try {
                 var fileText = ReadFileText(fileInfo);
@@ -189,16 +197,17 @@ public static class Configuration {
     internal static void ForgetCachedFile(string filePath)
         => FileTextCache.TryRemove(Path.GetFullPath(filePath), out _);
 
-    internal static DirectoryInfo GetCharacterDirectoryInfo(this IDalamudPluginInterface pluginInterface, ulong contentId) {
-        var directoryInfo = new DirectoryInfo(Path.Combine(pluginInterface.ConfigDirectory.FullName, contentId.ToString()));
-        
-        if (directoryInfo is { Exists: false } && contentId is not 0) {
-            directoryInfo.Create();
-        }
-        
-        directoryInfo.Refresh();
+    // 設定根目錄的路徑在插件生命週期內不變；Dalamud 的 ConfigDirectory 每次都 new 一份並查一次磁碟。
+    private static readonly ConditionalWeakTable<IDalamudPluginInterface, string> ConfigRootCache = new();
 
-        return directoryInfo;
+    private static string GetConfigRoot(IDalamudPluginInterface pluginInterface)
+        => ConfigRootCache.GetValue(pluginInterface, static pi => pi.ConfigDirectory.FullName);
+
+    internal static DirectoryInfo GetCharacterDirectoryInfo(this IDalamudPluginInterface pluginInterface, ulong contentId) {
+        var path = Path.Combine(GetConfigRoot(pluginInterface), contentId.ToString());
+
+        // CreateDirectory 對已存在的目錄只查一次磁碟，被刪掉時連上層一起補建（與原本先 Exists 再 Create 等價）。
+        return contentId is not 0 ? Directory.CreateDirectory(path) : new DirectoryInfo(path);
     }
 
     public static FileInfo GetCharacterFileInfo(this IDalamudPluginInterface pluginInterface, ulong contentId, string fileName) 
